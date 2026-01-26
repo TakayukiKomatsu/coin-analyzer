@@ -21,7 +21,6 @@ from crypto_forecast.application.ports import (
     CachePort,
     ClockPort,
     ForecastingPort,
-    ForecastResult,
     MarketDataPort,
     MLParams,
     ModelPort,
@@ -35,12 +34,22 @@ from crypto_forecast.domain.errors import (
     ForecastingError,
     InsufficientDataError,
 )
+from crypto_forecast.domain.services import ForecastStrategyService, ModelType
 
 logger = logging.getLogger(__name__)
 
 
 class AnalyzeAndForecastUseCase:
-    """Orchestrates coin analysis and forecasting."""
+    """Orchestrates coin analysis and forecasting.
+
+    This use case handles:
+    - Coin resolution and caching
+    - Price history retrieval
+    - Metrics calculation
+    - Forecast generation with model selection
+
+    Model selection logic is delegated to ForecastStrategyService (domain service).
+    """
 
     def __init__(
         self,
@@ -55,6 +64,7 @@ class AnalyzeAndForecastUseCase:
         self._clock = clock
         self._forecaster = forecaster
         self._model = model
+        self._strategy_service = ForecastStrategyService()
 
     async def execute(self, request: ForecastRequestDTO) -> ForecastResponseDTO:
         """Execute the analysis and forecast for requested coins.
@@ -305,12 +315,29 @@ class AnalyzeAndForecastUseCase:
         vol_annualized: float,
         warnings: list[str],
     ) -> ForecastPointDTO:
-        """Generate forecast for a single horizon."""
+        """Generate forecast for a single horizon.
 
-        # Try ML first if requested
-        if model_type in ("ml", "auto") and self._model is not None:
+        Uses ForecastStrategyService to determine model selection,
+        then orchestrates the actual forecasting via ports.
+        """
+        # Use domain service to determine strategy
+        strategy = self._strategy_service.select_strategy(
+            data_points=len(prices),
+            requested_model=model_type,
+            horizon=horizon,
+            lags=ml_config.lags,
+            backtest_days=ml_config.backtest_days,
+        )
+
+        logger.debug(f"Forecast strategy for {horizon}d: {strategy.reason}")
+
+        # Execute primary model with fallback chain
+        models_to_try = [strategy.primary_model] + strategy.fallback_chain
+
+        for current_model in models_to_try:
             try:
-                return await self._ml_forecast(
+                return await self._execute_model(
+                    model=current_model,
                     prices=prices,
                     dates=dates,
                     horizon=horizon,
@@ -319,78 +346,117 @@ class AnalyzeAndForecastUseCase:
                     use_cache=use_cache,
                     warnings=warnings,
                 )
-            except Exception as e:
-                if model_type == "ml":
-                    warnings.append(f"ML forecast failed for {horizon}d: {e}")
-                    # Fall through to ETS
-                else:
-                    logger.info(f"ML failed, trying fallback: {e}")
+            except (InsufficientDataError, ForecastingError, Exception) as e:
+                logger.info(f"{current_model.value} failed for {horizon}d: {e}")
+                if current_model == strategy.primary_model:
+                    warnings.append(f"{current_model.value} failed: {e}")
+                continue
 
-        # ETS/ARIMA fallback using ForecastingPort
-        if model_type in ("ets", "arima", "auto"):
-            try:
-                result = self._forecaster.auto_forecast(
-                    prices, horizon, model_preference="ets" if model_type == "ets" else "auto"
-                )
+        # All models failed - return placeholder
+        warnings.append(f"All forecasts failed for {horizon}d")
+        return ForecastPointDTO(
+            horizon_days=horizon,
+            p50=prices[-1] if prices else 0.0,
+            p10=None,
+            p90=None,
+            model_used="failed",
+            backtest=None,
+        )
 
-                # Backtest
-                backtest = self._forecaster.walk_forward_backtest(
-                    prices, horizon, test_window=ml_config.backtest_days, model_type="auto"
-                )
-                backtest_dto = None
-                if backtest:
-                    backtest_dto = BacktestDTO(mae=backtest.mae, mape=backtest.mape)
-                else:
-                    warnings.append(f"Insufficient data for {horizon}-day backtest")
+    async def _execute_model(
+        self,
+        model: ModelType,
+        prices: list[float],
+        dates: list,
+        horizon: int,
+        ml_config: MLConfigDTO,
+        coin_id: str,
+        use_cache: bool,
+        warnings: list[str],
+    ) -> ForecastPointDTO:
+        """Execute a specific forecasting model.
 
-                return ForecastPointDTO(
-                    horizon_days=horizon,
-                    p50=result.point_forecast,
-                    p10=result.lower_bound,
-                    p90=result.upper_bound,
-                    model_used=result.model_name,
-                    backtest=backtest_dto,
-                )
-            except (InsufficientDataError, ForecastingError) as e:
-                if model_type != "auto":
-                    warnings.append(f"ETS/ARIMA failed for {horizon}d: {e}")
+        Args:
+            model: The model type to execute
+            prices: Price data
+            dates: Date data
+            horizon: Forecast horizon
+            ml_config: ML configuration
+            coin_id: Coin identifier
+            use_cache: Whether to use cache
+            warnings: List to append warnings to
 
-        # Drift fallback using pure domain functions
-        try:
-            log_prices_list = forecasting.log_prices(prices)
-            if len(log_prices_list) < 10:
-                raise InsufficientDataError("Not enough data for drift forecast")
+        Returns:
+            ForecastPointDTO with results
 
-            drift = forecasting.calculate_drift(log_prices_list)
-            last_log_price = log_prices_list[-1]
-            point_forecast = forecasting.drift_point_forecast(last_log_price, drift, horizon)
+        Raises:
+            InsufficientDataError: If not enough data
+            ForecastingError: If model fails
+        """
+        if model == ModelType.ML:
+            if self._model is None:
+                raise ForecastingError("ML model port not configured")
+            return await self._ml_forecast(
+                prices=prices,
+                dates=dates,
+                horizon=horizon,
+                ml_config=ml_config,
+                coin_id=coin_id,
+                use_cache=use_cache,
+                warnings=warnings,
+            )
 
-            lower, upper = None, None
-            vol = forecasting.calculate_volatility(log_prices_list)
-            if vol is not None and vol > 0:
-                lower, upper = forecasting.drift_prediction_intervals(
-                    last_log_price, drift, horizon, vol
-                )
+        elif model in (ModelType.ARIMA, ModelType.ETS, ModelType.AUTO):
+            preference = "ets" if model == ModelType.ETS else "auto"
+            result = self._forecaster.auto_forecast(prices, horizon, model_preference=preference)
+
+            # Backtest
+            backtest = self._forecaster.walk_forward_backtest(
+                prices, horizon, test_window=ml_config.backtest_days, model_type="auto"
+            )
+            backtest_dto = None
+            if backtest:
+                backtest_dto = BacktestDTO(mae=backtest.mae, mape=backtest.mape)
+            else:
+                warnings.append(f"Insufficient data for {horizon}-day backtest")
 
             return ForecastPointDTO(
                 horizon_days=horizon,
-                p50=point_forecast,
-                p10=lower,
-                p90=upper,
-                model_used="drift (fallback)",
-                backtest=None,
+                p50=result.point_forecast,
+                p10=result.lower_bound,
+                p90=result.upper_bound,
+                model_used=result.model_name,
+                backtest=backtest_dto,
             )
-        except InsufficientDataError as e:
-            warnings.append(f"All forecasts failed for {horizon}d: {e}")
-            # Return a placeholder
-            return ForecastPointDTO(
-                horizon_days=horizon,
-                p50=prices[-1] if prices else 0.0,
-                p10=None,
-                p90=None,
-                model_used="failed",
-                backtest=None,
+
+        else:  # DRIFT
+            return self._execute_drift(prices, horizon)
+
+    def _execute_drift(self, prices: list[float], horizon: int) -> ForecastPointDTO:
+        """Execute drift forecast using pure domain functions."""
+        log_prices_list = forecasting.log_prices(prices)
+        if len(log_prices_list) < 10:
+            raise InsufficientDataError("Not enough data for drift forecast")
+
+        drift = forecasting.calculate_drift(log_prices_list)
+        last_log_price = log_prices_list[-1]
+        point_forecast = forecasting.drift_point_forecast(last_log_price, drift, horizon)
+
+        lower, upper = None, None
+        vol = forecasting.calculate_volatility(log_prices_list)
+        if vol is not None and vol > 0:
+            lower, upper = forecasting.drift_prediction_intervals(
+                last_log_price, drift, horizon, vol
             )
+
+        return ForecastPointDTO(
+            horizon_days=horizon,
+            p50=point_forecast,
+            p10=lower,
+            p90=upper,
+            model_used="drift",
+            backtest=None,
+        )
 
     async def _ml_forecast(
         self,
