@@ -2,7 +2,8 @@
 
 import logging
 import uuid
-from typing import Literal
+from datetime import date
+from typing import Any, Literal
 
 import numpy as np
 
@@ -19,12 +20,14 @@ from crypto_forecast.application.dto import (
 from crypto_forecast.application.ports import (
     CachePort,
     ClockPort,
+    ForecastingPort,
+    ForecastResult,
     MarketDataPort,
     MLParams,
     ModelPort,
 )
 from crypto_forecast.domain import features, forecasting, metrics
-from crypto_forecast.domain.entities import Metrics, PriceSeries, ResolvedCoin
+from crypto_forecast.domain.entities import Coin, PricePoint, PriceSeries, ResolvedCoin
 from crypto_forecast.domain.errors import (
     CoinResolutionError,
     DomainError,
@@ -44,11 +47,13 @@ class AnalyzeAndForecastUseCase:
         market_data: MarketDataPort,
         cache: CachePort,
         clock: ClockPort,
+        forecaster: ForecastingPort,
         model: ModelPort | None = None,
     ):
         self._market_data = market_data
         self._cache = cache
         self._clock = clock
+        self._forecaster = forecaster
         self._model = model
 
     async def execute(self, request: ForecastRequestDTO) -> ForecastResponseDTO:
@@ -141,33 +146,39 @@ class AnalyzeAndForecastUseCase:
         if use_cache:
             cached = await self._cache.get(cache_key)
             if cached:
-                from crypto_forecast.domain.entities import Coin
-
-                return ResolvedCoin(
-                    input_value=query,
-                    coin=Coin(
-                        coin_id=cached["coin_id"],
-                        symbol=cached["symbol"],
-                        name=cached["name"],
-                    ),
-                    resolution_reason=cached["reason"] + " (cached)",
-                )
+                return self._deserialize_resolved_coin(query, cached)
 
         resolved = await self._market_data.resolve_coin(query)
 
         if use_cache:
             await self._cache.set(
                 cache_key,
-                {
-                    "coin_id": resolved.coin.coin_id,
-                    "symbol": resolved.coin.symbol,
-                    "name": resolved.coin.name,
-                    "reason": resolved.resolution_reason,
-                },
+                self._serialize_resolved_coin(resolved),
                 ttl_seconds=86400,  # 24 hours
             )
 
         return resolved
+
+    def _serialize_resolved_coin(self, resolved: ResolvedCoin) -> dict[str, Any]:
+        """Serialize resolved coin for cache storage."""
+        return {
+            "coin_id": resolved.coin.coin_id,
+            "symbol": resolved.coin.symbol,
+            "name": resolved.coin.name,
+            "reason": resolved.resolution_reason,
+        }
+
+    def _deserialize_resolved_coin(self, query: str, data: dict[str, Any]) -> ResolvedCoin:
+        """Deserialize resolved coin from cache."""
+        return ResolvedCoin(
+            input_value=query,
+            coin=Coin(
+                coin_id=data["coin_id"],
+                symbol=data["symbol"],
+                name=data["name"],
+            ),
+            resolution_reason=data["reason"] + " (cached)",
+        )
 
     async def _get_history_with_cache(
         self,
@@ -182,32 +193,39 @@ class AnalyzeAndForecastUseCase:
         if use_cache:
             cached = await self._cache.get(cache_key)
             if cached:
-                from crypto_forecast.domain.entities import PricePoint, PriceSeries
-                from datetime import date
-
-                series = PriceSeries(coin_id=coin_id, vs_currency=vs_currency)
-                for point in cached["points"]:
-                    series.points.append(
-                        PricePoint(
-                            date=date.fromisoformat(point["date"]),
-                            price=point["price"],
-                        )
-                    )
-                return series
+                return self._deserialize_price_series(coin_id, vs_currency, cached)
 
         series = await self._market_data.get_price_history(coin_id, vs_currency, days)
 
         if use_cache and series.points:
             await self._cache.set(
                 cache_key,
-                {
-                    "points": [
-                        {"date": p.date.isoformat(), "price": p.price} for p in series.points
-                    ]
-                },
+                self._serialize_price_series(series),
                 ttl_seconds=1800,  # 30 minutes
             )
 
+        return series
+
+    def _serialize_price_series(self, series: PriceSeries) -> dict[str, Any]:
+        """Serialize price series for cache storage."""
+        return {
+            "points": [
+                {"date": p.date.isoformat(), "price": p.price} for p in series.points
+            ]
+        }
+
+    def _deserialize_price_series(
+        self, coin_id: str, vs_currency: str, data: dict[str, Any]
+    ) -> PriceSeries:
+        """Deserialize price series from cache."""
+        series = PriceSeries(coin_id=coin_id, vs_currency=vs_currency)
+        for point in data["points"]:
+            series.points.append(
+                PricePoint(
+                    date=date.fromisoformat(point["date"]),
+                    price=point["price"],
+                )
+            )
         return series
 
     async def _analyze_coin(
@@ -308,15 +326,15 @@ class AnalyzeAndForecastUseCase:
                 else:
                     logger.info(f"ML failed, trying fallback: {e}")
 
-        # ETS/ARIMA fallback
+        # ETS/ARIMA fallback using ForecastingPort
         if model_type in ("ets", "arima", "auto"):
             try:
-                result = forecasting.auto_forecast(
+                result = self._forecaster.auto_forecast(
                     prices, horizon, model_preference="ets" if model_type == "ets" else "auto"
                 )
 
                 # Backtest
-                backtest = forecasting.walk_forward_backtest(
+                backtest = self._forecaster.walk_forward_backtest(
                     prices, horizon, test_window=ml_config.backtest_days, model_type="auto"
                 )
                 backtest_dto = None
@@ -337,16 +355,28 @@ class AnalyzeAndForecastUseCase:
                 if model_type != "auto":
                     warnings.append(f"ETS/ARIMA failed for {horizon}d: {e}")
 
-        # Drift fallback
+        # Drift fallback using pure domain functions
         try:
-            daily_vol = vol_annualized / (365**0.5) if vol_annualized else None
-            result = forecasting.drift_forecast(prices, horizon, daily_vol)
+            log_prices_list = forecasting.log_prices(prices)
+            if len(log_prices_list) < 10:
+                raise InsufficientDataError("Not enough data for drift forecast")
+
+            drift = forecasting.calculate_drift(log_prices_list)
+            last_log_price = log_prices_list[-1]
+            point_forecast = forecasting.drift_point_forecast(last_log_price, drift, horizon)
+
+            lower, upper = None, None
+            vol = forecasting.calculate_volatility(log_prices_list)
+            if vol is not None and vol > 0:
+                lower, upper = forecasting.drift_prediction_intervals(
+                    last_log_price, drift, horizon, vol
+                )
 
             return ForecastPointDTO(
                 horizon_days=horizon,
-                p50=result.point_forecast,
-                p10=result.lower_bound,
-                p90=result.upper_bound,
+                p50=point_forecast,
+                p10=lower,
+                p90=upper,
                 model_used="drift (fallback)",
                 backtest=None,
             )
