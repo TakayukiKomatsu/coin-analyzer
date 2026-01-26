@@ -9,6 +9,7 @@ def reset_singletons():
     from crypto_forecast.infrastructure.web.dependencies import (
         get_cache,
         get_clock,
+        get_forecaster,
         get_market_data,
         get_model,
     )
@@ -16,6 +17,7 @@ def reset_singletons():
     # Clear LRU caches
     get_cache.cache_clear()
     get_clock.cache_clear()
+    get_forecaster.cache_clear()
     get_market_data.cache_clear()
     get_model.cache_clear()
 
@@ -24,5 +26,6 @@ def reset_singletons():
     # Clear again after test
     get_cache.cache_clear()
     get_clock.cache_clear()
+    get_forecaster.cache_clear()
     get_market_data.cache_clear()
     get_model.cache_clear()

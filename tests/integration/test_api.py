@@ -1,8 +1,7 @@
 """Integration tests for the API with mocked CoinGecko."""
 
 from datetime import date, datetime, timezone
-from typing import Any
-from unittest.mock import AsyncMock
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -11,16 +10,19 @@ from fastapi.testclient import TestClient
 from crypto_forecast.application.ports import (
     CachePort,
     ClockPort,
+    ForecastingPort,
+    ForecastResult,
     MarketDataPort,
     MLParams,
     ModelBundle,
     ModelPort,
     QuantilePrediction,
 )
-from crypto_forecast.domain.entities import Coin, PricePoint, PriceSeries, ResolvedCoin
+from crypto_forecast.domain.entities import BacktestResult, Coin, PricePoint, PriceSeries, ResolvedCoin
 from crypto_forecast.infrastructure.web.dependencies import (
     get_cache,
     get_clock,
+    get_forecaster,
     get_market_data,
     get_model,
 )
@@ -162,6 +164,68 @@ class MockModelPort(ModelPort):
         return "mock_hash"
 
 
+class MockForecastingPort(ForecastingPort):
+    """Mock forecasting for testing."""
+
+    def ets_forecast(
+        self,
+        prices: list[float],
+        horizon: int,
+    ) -> ForecastResult:
+        """Return mock ETS forecast."""
+        last_price = prices[-1]
+        return ForecastResult(
+            point_forecast=last_price * 1.05,
+            lower_bound=last_price * 0.95,
+            upper_bound=last_price * 1.15,
+            model_name="ets",
+        )
+
+    def arima_forecast(
+        self,
+        prices: list[float],
+        horizon: int,
+        max_p: int = 3,
+        max_d: int = 1,
+        max_q: int = 3,
+    ) -> ForecastResult:
+        """Return mock ARIMA forecast."""
+        last_price = prices[-1]
+        return ForecastResult(
+            point_forecast=last_price * 1.03,
+            lower_bound=last_price * 0.93,
+            upper_bound=last_price * 1.13,
+            model_name="arima(1,0,1)",
+        )
+
+    def auto_forecast(
+        self,
+        prices: list[float],
+        horizon: int,
+        model_preference: Literal["ets", "arima", "auto"] = "auto",
+    ) -> ForecastResult:
+        """Return mock auto forecast."""
+        last_price = prices[-1]
+        return ForecastResult(
+            point_forecast=last_price * 1.04,
+            lower_bound=last_price * 0.94,
+            upper_bound=last_price * 1.14,
+            model_name="arima(1,0,0)",
+        )
+
+    def walk_forward_backtest(
+        self,
+        prices: list[float],
+        horizon: int,
+        test_window: int = 60,
+        model_type: Literal["ets", "arima", "auto", "drift"] = "auto",
+    ) -> BacktestResult | None:
+        """Return mock backtest result."""
+        if len(prices) < test_window + horizon + 60:
+            return None
+        return BacktestResult(mae=1000.0, mape=0.05)
+
+
 @pytest.fixture
 def mock_dependencies():
     """Override dependencies with mocks."""
@@ -169,11 +233,13 @@ def mock_dependencies():
     mock_cache = MockCache()
     mock_market = MockMarketData()
     mock_model = MockModelPort()
+    mock_forecaster = MockForecastingPort()
 
     app.dependency_overrides[get_clock] = lambda: mock_clock
     app.dependency_overrides[get_cache] = lambda: mock_cache
     app.dependency_overrides[get_market_data] = lambda: mock_market
     app.dependency_overrides[get_model] = lambda: mock_model
+    app.dependency_overrides[get_forecaster] = lambda: mock_forecaster
 
     yield
 
