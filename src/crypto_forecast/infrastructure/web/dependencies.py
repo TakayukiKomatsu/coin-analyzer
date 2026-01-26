@@ -11,13 +11,14 @@ from crypto_forecast.application.ports import (
     ClockPort,
     ForecastingPort,
     MarketDataPort,
+    ModelCachePort,
     ModelPort,
 )
 from crypto_forecast.application.use_cases import AnalyzeAndForecastUseCase
 from crypto_forecast.infrastructure.apis import CoinGeckoClient
 from crypto_forecast.infrastructure.cache import FileCache
 from crypto_forecast.infrastructure.forecasting import StatsmodelsAdapter
-from crypto_forecast.infrastructure.ml import LightGBMModelAdapter
+from crypto_forecast.infrastructure.ml import LightGBMModelAdapter, LightGBMModelCache
 
 
 class SystemClock(ClockPort):
@@ -60,12 +61,19 @@ def get_forecaster() -> ForecastingPort:
     return StatsmodelsAdapter()
 
 
+@lru_cache(maxsize=1)
+def get_model_cache() -> ModelCachePort:
+    """Get singleton model cache instance."""
+    return LightGBMModelCache()
+
+
 def get_use_case(
     market_data: Annotated[MarketDataPort, Depends(get_market_data)],
     cache: Annotated[CachePort, Depends(get_cache)],
     clock: Annotated[ClockPort, Depends(get_clock)],
     forecaster: Annotated[ForecastingPort, Depends(get_forecaster)],
     model: Annotated[ModelPort, Depends(get_model)],
+    model_cache: Annotated[ModelCachePort, Depends(get_model_cache)],
 ) -> AnalyzeAndForecastUseCase:
     """Create the main use case with dependencies."""
     return AnalyzeAndForecastUseCase(
@@ -74,6 +82,7 @@ def get_use_case(
         clock=clock,
         forecaster=forecaster,
         model=model,
+        model_cache=model_cache,
     )
 
 

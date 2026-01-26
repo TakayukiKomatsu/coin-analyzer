@@ -12,6 +12,7 @@ def reset_singletons():
         get_forecaster,
         get_market_data,
         get_model,
+        get_model_cache,
     )
 
     # Clear LRU caches
@@ -20,6 +21,7 @@ def reset_singletons():
     get_forecaster.cache_clear()
     get_market_data.cache_clear()
     get_model.cache_clear()
+    get_model_cache.cache_clear()
 
     yield
 
@@ -29,3 +31,4 @@ def reset_singletons():
     get_forecaster.cache_clear()
     get_market_data.cache_clear()
     get_model.cache_clear()
+    get_model_cache.cache_clear()

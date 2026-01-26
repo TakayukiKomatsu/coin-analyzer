@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import random
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 import httpx
@@ -341,8 +341,8 @@ class CoinGeckoClient(MarketDataPort):
         seen_dates: set[date] = set()
 
         for timestamp_ms, price in prices_data:
-            # Convert timestamp to date
-            dt = datetime.utcfromtimestamp(timestamp_ms / 1000)
+            # Convert timestamp to date (using timezone-aware method)
+            dt = datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc)
             d = dt.date()
 
             # Skip duplicates (keep first occurrence)

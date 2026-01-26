@@ -2,6 +2,7 @@
 
 import json
 import logging
+import random
 import sqlite3
 import time
 from pathlib import Path
@@ -90,8 +91,6 @@ class FileCache(CachePort):
 
         with sqlite3.connect(self._db_path) as conn:
             # Periodically cleanup (1% chance per write)
-            import random
-
             if random.random() < 0.01:
                 self._cleanup_expired(conn)
 

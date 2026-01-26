@@ -2,13 +2,16 @@
 
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from crypto_forecast import __version__
 from crypto_forecast.application.dto import ForecastRequestDTO, MLConfigDTO
 
+from .auth import verify_api_key
 from .dependencies import UseCaseDep
+from .rate_limit import get_rate_limit_string, limiter
+from .settings import get_settings
 
 router = APIRouter()
 
@@ -123,9 +126,12 @@ async def health_check() -> HealthResponse:
 
 
 @router.post("/v1/forecast", response_model=ForecastResponse)
+@limiter.limit(get_rate_limit_string)
 async def forecast(
-    request: ForecastRequest,
+    request: Request,
+    body: ForecastRequest,
     use_case: UseCaseDep,
+    api_key: str | None = Depends(verify_api_key),
 ) -> ForecastResponse:
     """Analyze and forecast cryptocurrency prices.
 
@@ -146,30 +152,30 @@ async def forecast(
     try:
         # Convert ML config
         ml_config = MLConfigDTO()
-        if request.ml:
+        if body.ml:
             ml_config = MLConfigDTO(
-                lags=request.ml.lags,
-                last_n_days_train=request.ml.last_n_days_train,
-                backtest_days=request.ml.backtest_days,
-                quantiles=request.ml.quantiles,
-                num_threads=request.ml.num_threads,
-                n_estimators=request.ml.n_estimators,
-                learning_rate=request.ml.learning_rate,
-                max_depth=request.ml.max_depth,
-                num_leaves=request.ml.num_leaves,
-                min_data_in_leaf=request.ml.min_data_in_leaf,
+                lags=body.ml.lags,
+                last_n_days_train=body.ml.last_n_days_train,
+                backtest_days=body.ml.backtest_days,
+                quantiles=body.ml.quantiles,
+                num_threads=body.ml.num_threads,
+                n_estimators=body.ml.n_estimators,
+                learning_rate=body.ml.learning_rate,
+                max_depth=body.ml.max_depth,
+                num_leaves=body.ml.num_leaves,
+                min_data_in_leaf=body.ml.min_data_in_leaf,
             )
 
         # Convert to internal DTO
         dto = ForecastRequestDTO(
-            coins=request.coins,
-            vs_currency=request.vs_currency,
-            days_history=request.days_history,
-            horizons_days=request.horizons_days,
-            model=request.model,
-            use_cache=request.use_cache,
-            include_series=request.include_series,
-            backend=request.backend,
+            coins=body.coins,
+            vs_currency=body.vs_currency,
+            days_history=body.days_history,
+            horizons_days=body.horizons_days,
+            model=body.model,
+            use_cache=body.use_cache,
+            include_series=body.include_series,
+            backend=body.backend,
             ml=ml_config,
         )
 

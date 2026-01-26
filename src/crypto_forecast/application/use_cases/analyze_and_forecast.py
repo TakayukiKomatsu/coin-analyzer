@@ -23,6 +23,7 @@ from crypto_forecast.application.ports import (
     ForecastingPort,
     MarketDataPort,
     MLParams,
+    ModelCachePort,
     ModelPort,
 )
 from crypto_forecast.domain import features, forecasting, metrics
@@ -58,12 +59,14 @@ class AnalyzeAndForecastUseCase:
         clock: ClockPort,
         forecaster: ForecastingPort,
         model: ModelPort | None = None,
+        model_cache: ModelCachePort | None = None,
     ):
         self._market_data = market_data
         self._cache = cache
         self._clock = clock
         self._forecaster = forecaster
         self._model = model
+        self._model_cache = model_cache
         self._strategy_service = ForecastStrategyService()
 
     async def execute(self, request: ForecastRequestDTO) -> ForecastResponseDTO:
@@ -521,14 +524,16 @@ class AnalyzeAndForecastUseCase:
         cache_key = f"model:{coin_id}:{horizon}:{model_hash}"
 
         model_bundle = None
-        if use_cache:
-            cached = await self._cache.get(cache_key)
-            if cached:
-                # Note: can't easily serialize LightGBM models in basic cache
-                # So we skip model caching for now and retrain
-                pass
+        if use_cache and self._model_cache is not None:
+            try:
+                model_bundle = await self._model_cache.get(cache_key)
+                if model_bundle:
+                    logger.info(f"Using cached model for {coin_id} {horizon}d")
+            except Exception as e:
+                logger.warning(f"Model cache get failed: {e}")
+                model_bundle = None
 
-        # Train models
+        # Train models if not cached
         if model_bundle is None:
             model_bundle = self._model.train_quantile_models(
                 X_train=X_train,
@@ -538,6 +543,17 @@ class AnalyzeAndForecastUseCase:
             )
             model_bundle.feature_names = dataset.feature_names
             model_bundle.horizon = horizon
+
+            # Cache the trained model
+            if use_cache and self._model_cache is not None:
+                try:
+                    await self._model_cache.set(
+                        cache_key,
+                        model_bundle,
+                        ttl_seconds=86400,  # 24 hours
+                    )
+                except Exception as e:
+                    logger.warning(f"Model cache set failed: {e}")
 
         # Backtest on held-out data
         backtest_dto = self._run_ml_backtest(

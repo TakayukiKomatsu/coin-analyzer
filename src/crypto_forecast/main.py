@@ -4,12 +4,17 @@ import logging
 import sys
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from pythonjsonlogger import jsonlogger
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 
 from crypto_forecast import __version__
 from crypto_forecast.infrastructure.web import RequestIdMiddleware, router
 from crypto_forecast.infrastructure.web.middleware import get_request_id
+from crypto_forecast.infrastructure.web.rate_limit import limiter
+from crypto_forecast.infrastructure.web.settings import get_settings
 
 
 def setup_logging() -> None:
@@ -58,6 +63,12 @@ app = FastAPI(
     version=__version__,
     lifespan=lifespan,
 )
+
+# Configure rate limiting
+settings = get_settings()
+if settings.rate_limit_enabled:
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # Add middleware
 app.add_middleware(RequestIdMiddleware)
